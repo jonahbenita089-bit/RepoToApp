@@ -54,6 +54,10 @@ import com.example.domain.ProjectStack
 import com.example.domain.WorkflowConfig
 import com.example.ui.RepoForgeUiState
 import com.example.ui.RepoInspectState
+import com.example.ui.components.AndroidKeystoreDialog
+import com.example.ui.components.AndroidSigningSecretsStatusCard
+import com.example.ui.components.AppleCertificateDialog
+import com.example.ui.components.AppleSigningSecretsStatusCard
 import com.example.ui.components.EmptySectionCard
 import com.example.ui.components.MonospaceCodeBox
 import com.example.ui.components.SectionHeaderRow
@@ -64,6 +68,11 @@ import com.example.ui.theme.MonoBadgeStyle
 fun WorkflowScreen(
     uiState: RepoForgeUiState,
     onUpdateConfig: ((WorkflowConfig) -> WorkflowConfig) -> Unit,
+    onRefreshSecrets: () -> Unit,
+    onUploadAppleCertificateSecrets: (String, String, String, () -> Unit) -> Unit,
+    onClearAppleCertError: () -> Unit,
+    onUploadAndroidKeystoreSecrets: (String, String, String, String, () -> Unit) -> Unit,
+    onClearAndroidKeystoreError: () -> Unit,
     onCopyYaml: () -> Unit,
     onShareYaml: () -> Unit,
     onExportYamlFile: () -> Unit,
@@ -75,6 +84,8 @@ fun WorkflowScreen(
 ) {
     val inspected = (uiState.inspectState as? RepoInspectState.Success)?.repo
     val config = uiState.workflowConfig
+    var showAppleCertDialog by remember { mutableStateOf(false) }
+    var showAndroidKeystoreDialog by remember { mutableStateOf(false) }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -230,6 +241,41 @@ fun WorkflowScreen(
                             }
                         }
 
+                        if (config.buildApk) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Android JDK",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                listOf("17", "21").forEach { jdk ->
+                                    FilterChip(
+                                        selected = config.javaVersion == jdk,
+                                        onClick = { onUpdateConfig { it.copy(javaVersion = jdk) } },
+                                        label = { Text("JDK $jdk") },
+                                        modifier = Modifier.testTag("java_version_$jdk"),
+                                    )
+                                }
+                            }
+                            if (config.buildMode == BuildMode.RELEASE) {
+                                AndroidSigningSecretsStatusCard(
+                                    repoFullName = inspected?.slug?.fullName,
+                                    hasGitHubToken = uiState.authenticatedUser != null,
+                                    installedSecretNames = uiState.installedSecretNames,
+                                    isLoadingSecrets = uiState.isLoadingSecrets,
+                                    onRefreshSecrets = onRefreshSecrets,
+                                    onOpenInstaller = {
+                                        onClearAndroidKeystoreError()
+                                        showAndroidKeystoreDialog = true
+                                    },
+                                )
+                            }
+                        }
+
                         if (config.buildIpa) {
                             Text(
                                 text = "iOS IPA Packaging Mode",
@@ -272,6 +318,19 @@ fun WorkflowScreen(
                                         }
                                     }
                                 }
+                            }
+                            if (config.iosPackagingMode == IosPackagingMode.SIGNED_IPA) {
+                                AppleSigningSecretsStatusCard(
+                                    repoFullName = inspected?.slug?.fullName,
+                                    hasGitHubToken = uiState.authenticatedUser != null,
+                                    installedSecretNames = uiState.installedSecretNames,
+                                    isLoadingSecrets = uiState.isLoadingSecrets,
+                                    onRefreshSecrets = onRefreshSecrets,
+                                    onOpenInstaller = {
+                                        onClearAppleCertError()
+                                        showAppleCertDialog = true
+                                    },
+                                )
                             }
                         }
 
@@ -450,5 +509,38 @@ fun WorkflowScreen(
                 MonospaceCodeBox(code = uiState.generatedYaml)
             }
         }
+    }
+
+    if (showAppleCertDialog && inspected != null) {
+        AppleCertificateDialog(
+            repoFullName = inspected.slug.fullName,
+            isUploading = uiState.isUploadingAppleCert,
+            errorMessage = uiState.appleCertError,
+            onDismiss = { showAppleCertDialog = false },
+            onClearError = onClearAppleCertError,
+            onInstallSecrets = { p12, password, profile ->
+                onUploadAppleCertificateSecrets(p12, password, profile) {
+                    showAppleCertDialog = false
+                }
+            },
+            onUseUnsignedIpaInstead = {
+                onUpdateConfig { it.copy(iosPackagingMode = IosPackagingMode.UNSIGNED_IPA) }
+            },
+        )
+    }
+
+    if (showAndroidKeystoreDialog && inspected != null) {
+        AndroidKeystoreDialog(
+            repoFullName = inspected.slug.fullName,
+            isUploading = uiState.isUploadingAndroidKeystore,
+            errorMessage = uiState.androidKeystoreError,
+            onDismiss = { showAndroidKeystoreDialog = false },
+            onClearError = onClearAndroidKeystoreError,
+            onInstallKeystore = { keystoreB64, storePass, alias, keyPass ->
+                onUploadAndroidKeystoreSecrets(keystoreB64, storePass, alias, keyPass) {
+                    showAndroidKeystoreDialog = false
+                }
+            },
+        )
     }
 }

@@ -13,15 +13,22 @@ import com.example.data.remote.GitHubUserDto
 import com.example.data.remote.GitHubWorkflowDto
 import com.example.data.remote.GitHubWorkflowRunDto
 import com.example.data.remote.PutFileRequestDto
+import com.example.data.remote.PutGitHubSecretRequestDto
 import com.example.data.remote.WorkflowDispatchRequestDto
 import com.example.domain.ArtifactPackageManager
+import com.example.domain.CiStatusAnalyzer
+import com.example.domain.GitHubSecretEncryptor
+import com.example.domain.ParsedJobLogs
 import com.example.domain.ProjectStack
 import com.example.domain.RepoSlug
 import com.example.domain.StackDetectionResult
 import com.example.domain.StackDetector
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import retrofit2.HttpException
+import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 
 data class InspectedRepository(
@@ -209,6 +216,160 @@ class RepoForgeRepository(
         api.getRunJobs(slug.owner, slug.repo, runId).jobs
     }.recoverCatching { throwable ->
         throw IllegalStateException(formatGitHubError(throwable), throwable)
+    }
+
+    suspend fun fetchJobLogs(slug: RepoSlug, jobId: Long): Result<ParsedJobLogs> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "https://api.github.com/repos/${slug.owner}/${slug.repo}/actions/jobs/$jobId/logs"
+            networkClient.executeAuthorizedDownload(url).use { resp ->
+                when (resp.code) {
+                    401 -> error("GitHub token required or rejected (401). Add a Personal Access Token in Account to stream job logs.")
+                    403 -> error("Permission denied (403) reading Actions logs. Ensure your token has 'repo' and 'actions:read' scopes.")
+                    404 -> error("Logs not available yet (404). Queued or initializing jobs may not have output.")
+                    410 -> error("Job logs have expired on GitHub (410 Gone).")
+                }
+                if (!resp.isSuccessful) {
+                    error("Unable to fetch job logs (HTTP ${resp.code}).")
+                }
+
+                val body = resp.body ?: error("GitHub returned an empty log stream.")
+                val maxBytes = 1_500_000
+                val buffer = ByteArray(8192)
+                val out = ByteArrayOutputStream()
+                var totalRead = 0
+                var truncated = false
+
+                body.byteStream().use { stream ->
+                    while (true) {
+                        val read = stream.read(buffer)
+                        if (read == -1) break
+                        if (totalRead + read <= maxBytes) {
+                            out.write(buffer, 0, read)
+                            totalRead += read
+                        } else {
+                            // Keep a rolling tail window when logs exceed 1.5 MB so final errors are preserved
+                            truncated = true
+                            val existing = out.toByteArray()
+                            val keepFromExisting = (maxBytes / 2).coerceAtMost(existing.size)
+                            out.reset()
+                            if (keepFromExisting > 0) {
+                                out.write(existing, existing.size - keepFromExisting, keepFromExisting)
+                            }
+                            out.write(buffer, 0, read.coerceAtMost(maxBytes / 2))
+                            totalRead = out.size()
+                        }
+                    }
+                }
+
+                val rawText = out.toString(StandardCharsets.UTF_8.name())
+                CiStatusAnalyzer.parseGitHubJobLogs(
+                    jobId = jobId,
+                    rawLogs = rawText,
+                    truncated = truncated,
+                )
+            }
+        }
+    }
+
+    suspend fun fetchRepoSecretNames(slug: RepoSlug): Result<Set<String>> = runCatching {
+        if (networkClient.currentToken().isBlank()) return@runCatching emptySet()
+        api.getRepoSecrets(slug.owner, slug.repo).secrets.map { it.name }.toSet()
+    }.recoverCatching { throwable ->
+        if (throwable is HttpException && (throwable.code() == 403 || throwable.code() == 404)) {
+            emptySet()
+        } else {
+            throw IllegalStateException(formatGitHubError(throwable), throwable)
+        }
+    }
+
+    suspend fun uploadAppleSigningSecrets(
+        slug: RepoSlug,
+        rawP12Base64: String,
+        certPassword: String,
+        rawProfileBase64: String,
+    ): Result<Set<String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(networkClient.currentToken().isNotBlank()) {
+                "Sign in with a GitHub Personal Access Token ('repo' scope) before uploading signing secrets."
+            }
+            val cleanP12 = GitHubSecretEncryptor.normalizeAndValidateBase64(rawP12Base64)
+                ?: error("Invalid Apple .p12 certificate data. Pick a valid .p12 file or paste valid Base64.")
+            val cleanProfile = GitHubSecretEncryptor.normalizeAndValidateBase64(rawProfileBase64)
+                ?: error("Invalid .mobileprovision profile data. Pick a valid .mobileprovision file or paste valid Base64.")
+
+            val publicKey = api.getActionsPublicKey(slug.owner, slug.repo)
+
+            suspend fun putEncryptedSecret(name: String, plaintext: String) {
+                val encrypted = GitHubSecretEncryptor.seal(publicKey.key, plaintext)
+                val resp = api.putRepoSecret(
+                    owner = slug.owner,
+                    repo = slug.repo,
+                    secretName = name,
+                    body = PutGitHubSecretRequestDto(
+                        encryptedValue = encrypted,
+                        keyId = publicKey.keyId,
+                    ),
+                )
+                if (!resp.isSuccessful) {
+                    val errorText = resp.errorBody()?.string().orEmpty()
+                    error(parseGitHubErrorBody(resp.code(), errorText, resp.message()))
+                }
+            }
+
+            putEncryptedSecret("APPLE_CERTIFICATE_BASE64", cleanP12)
+            putEncryptedSecret("APPLE_CERT_PASSWORD", certPassword)
+            putEncryptedSecret("PROVISIONING_PROFILE_BASE64", cleanProfile)
+
+            api.getRepoSecrets(slug.owner, slug.repo).secrets.map { it.name }.toSet()
+        }.recoverCatching { throwable ->
+            throw IllegalStateException(formatGitHubError(throwable), throwable)
+        }
+    }
+
+    suspend fun uploadAndroidKeystoreSecrets(
+        slug: RepoSlug,
+        rawKeystoreBase64: String,
+        storePassword: String,
+        keyAlias: String,
+        keyPassword: String,
+    ): Result<Set<String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(networkClient.currentToken().isNotBlank()) {
+                "Sign in with a GitHub Personal Access Token ('repo' scope) before uploading keystore secrets."
+            }
+            val cleanKeystore = GitHubSecretEncryptor.normalizeAndValidateBase64(rawKeystoreBase64)
+                ?: error("Invalid keystore data. Pick a valid .jks or .keystore file or paste valid Base64.")
+            val aliasClean = keyAlias.trim()
+            require(aliasClean.isNotBlank()) { "Key alias is required." }
+
+            val publicKey = api.getActionsPublicKey(slug.owner, slug.repo)
+
+            suspend fun putEncryptedSecret(name: String, plaintext: String) {
+                val encrypted = GitHubSecretEncryptor.seal(publicKey.key, plaintext)
+                val resp = api.putRepoSecret(
+                    owner = slug.owner,
+                    repo = slug.repo,
+                    secretName = name,
+                    body = PutGitHubSecretRequestDto(
+                        encryptedValue = encrypted,
+                        keyId = publicKey.keyId,
+                    ),
+                )
+                if (!resp.isSuccessful) {
+                    val errorText = resp.errorBody()?.string().orEmpty()
+                    error(parseGitHubErrorBody(resp.code(), errorText, resp.message()))
+                }
+            }
+
+            putEncryptedSecret("ANDROID_KEYSTORE_BASE64", cleanKeystore)
+            putEncryptedSecret("ANDROID_KEYSTORE_PASSWORD", storePassword)
+            putEncryptedSecret("ANDROID_KEY_ALIAS", aliasClean)
+            putEncryptedSecret("ANDROID_KEY_PASSWORD", keyPassword.ifBlank { storePassword })
+
+            api.getRepoSecrets(slug.owner, slug.repo).secrets.map { it.name }.toSet()
+        }.recoverCatching { throwable ->
+            throw IllegalStateException(formatGitHubError(throwable), throwable)
+        }
     }
 
     suspend fun cancelWorkflowRun(slug: RepoSlug, runId: Long): Result<Unit> = runCatching {

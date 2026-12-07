@@ -92,6 +92,7 @@ import com.example.ui.theme.ThemePreference
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 const val ROUTE_STUDIO = "studio"
@@ -141,13 +142,16 @@ fun AppContent() {
     var pendingAccountSetup by remember { mutableStateOf<PendingAccountSetup?>(null) }
 
     LaunchedEffect(Unit) {
-        attemptAutoSignIn(
-            context = context,
-            credentialManager = credentialManager,
-            onAuthSuccess = {},
-            onUnauthenticated = {},
-            scope = scope,
-        )
+        if (auth.currentUser == null) {
+            delay(450)
+            attemptAutoSignIn(
+                context = context,
+                credentialManager = credentialManager,
+                onAuthSuccess = {},
+                onUnauthenticated = {},
+                scope = scope,
+            )
+        }
     }
 
     RepoForgeTheme(themePreference = prefsState.themePreference) {
@@ -388,6 +392,11 @@ fun RepoForgeApp(
                             WorkflowScreen(
                                 uiState = uiState,
                                 onUpdateConfig = viewModel::updateWorkflowConfig,
+                                onRefreshSecrets = viewModel::refreshRepoSecrets,
+                                onUploadAppleCertificateSecrets = viewModel::uploadAppleCertificateSecrets,
+                                onClearAppleCertError = viewModel::clearAppleCertError,
+                                onUploadAndroidKeystoreSecrets = viewModel::uploadAndroidKeystoreSecrets,
+                                onClearAndroidKeystoreError = viewModel::clearAndroidKeystoreError,
                                 onCopyYaml = {
                                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                     clipboard.setPrimaryClip(
@@ -419,11 +428,35 @@ fun RepoForgeApp(
                                 uiState = uiState,
                                 onRefresh = viewModel::refreshRuns,
                                 onTriggerWorkflow = viewModel::triggerExistingWorkflow,
+                                onSelectTrackedRun = viewModel::selectTrackedRun,
                                 onLoadRunJobs = viewModel::loadJobsForRun,
+                                onLoadJobLogs = viewModel::loadLogsForJob,
+                                onCopyLogs = { logText ->
+                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    clipboard.setPrimaryClip(
+                                        ClipData.newPlainText("RepoForge Build Logs", logText),
+                                    )
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Copied build logs to clipboard")
+                                    }
+                                },
                                 onCancelRun = viewModel::cancelRun,
                                 onOpenUrl = ::openUrlInBrowser,
                                 onGoToStudio = { navigateToTab(ROUTE_STUDIO) },
                                 onGoToWorkflowBuilder = { navigateToTab(ROUTE_WORKFLOW) },
+                                onOpenPackages = { navigateToTab(ROUTE_ARTIFACTS) },
+                                onUploadAppleCertificateSecrets = viewModel::uploadAppleCertificateSecrets,
+                                onClearAppleCertError = viewModel::clearAppleCertError,
+                                onSwitchToUnsignedIpaAndRebuild = viewModel::switchToUnsignedIpaAndRebuild,
+                                onPushUpdatedSignedWorkflowAndRebuild = {
+                                    viewModel.updateWorkflowConfig {
+                                        it.copy(buildIpa = true, iosPackagingMode = com.example.domain.IosPackagingMode.SIGNED_IPA)
+                                    }
+                                    viewModel.commitWorkflowToRepo(triggerAfterCommit = true)
+                                },
+                                onUploadAndroidKeystoreSecrets = viewModel::uploadAndroidKeystoreSecrets,
+                                onClearAndroidKeystoreError = viewModel::clearAndroidKeystoreError,
+                                onPushUpdatedApkWorkflowAndRebuild = viewModel::pushUpdatedApkWorkflowAndRebuild,
                             )
                         }
                         composable(ROUTE_ARTIFACTS) {

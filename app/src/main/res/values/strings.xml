@@ -2,7 +2,7 @@
     <string name="app_name">RepoForge</string>
     <string name="nav_studio">Studio</string>
     <string name="nav_workflow">Pipeline</string>
-    <string name="nav_runs">Runs</string>
+    <string name="nav_runs">Monitor</string>
     <string name="nav_artifacts">Packages</string>
     <string name="nav_settings">Account</string>
     <string name="auth_title">Create your RepoForge Account</string>

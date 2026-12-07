@@ -20,9 +20,11 @@ class GitHubNetworkClient {
 
     fun currentToken(): String = authToken
 
-    private val moshi: Moshi = Moshi.Builder()
-        .addLast(KotlinJsonAdapterFactory())
-        .build()
+    private val moshi: Moshi by lazy {
+        Moshi.Builder()
+            .addLast(KotlinJsonAdapterFactory())
+            .build()
+    }
 
     private val apiHeaderInterceptor = Interceptor { chain ->
         val original = chain.request()
@@ -38,21 +40,25 @@ class GitHubNetworkClient {
         chain.proceed(builder.build())
     }
 
-    private val apiOkHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .addInterceptor(apiHeaderInterceptor)
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .build()
+    private val apiOkHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .addInterceptor(apiHeaderInterceptor)
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
 
     // Dedicated OkHttpClient for binary artifact downloads that handles GitHub's 302 redirect
     // to external blob storage without forwarding the GitHub Bearer token to third-party hosts.
-    val downloadClient: OkHttpClient = OkHttpClient.Builder()
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .build()
+    val downloadClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .build()
+    }
 
     fun executeAuthorizedDownload(url: String): Response {
         val initialBuilder = okhttp3.Request.Builder()
@@ -86,10 +92,12 @@ class GitHubNetworkClient {
         return response
     }
 
-    val apiService: GitHubApiService = Retrofit.Builder()
-        .baseUrl("https://api.github.com/")
-        .client(apiOkHttpClient)
-        .addConverterFactory(MoshiConverterFactory.create(moshi))
-        .build()
-        .create(GitHubApiService::class.java)
+    val apiService: GitHubApiService by lazy {
+        Retrofit.Builder()
+            .baseUrl("https://api.github.com/")
+            .client(apiOkHttpClient)
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+            .create(GitHubApiService::class.java)
+    }
 }

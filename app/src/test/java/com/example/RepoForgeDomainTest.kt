@@ -73,4 +73,54 @@ class RepoForgeDomainTest {
         assertTrue(yaml.contains("publish_release:"))
         assertTrue(yaml.contains("needs.build_apk.result == 'success' || needs.build_ipa.result == 'success'"))
     }
+
+    @Test
+    fun generateSignedIpaAppleCertificateWorkflow() {
+        val yaml = WorkflowGenerator.generate(
+            WorkflowConfig(
+                stack = ProjectStack.IOS_NATIVE,
+                branch = "main",
+                buildApk = false,
+                buildIpa = true,
+                iosPackagingMode = IosPackagingMode.SIGNED_IPA,
+            ),
+        )
+        assertTrue(yaml.contains("APPLE_CERTIFICATE_BASE64"))
+        assertTrue(yaml.contains("PROVISIONING_PROFILE_BASE64"))
+        assertTrue(yaml.contains("security set-key-partition-list"))
+        assertTrue(yaml.contains("ExportOptions.plist"))
+        assertTrue(yaml.contains("xcodebuild -exportArchive"))
+    }
+
+    @Test
+    fun generateHardenedAndroidApkWorkflow() {
+        val androidYaml = WorkflowGenerator.generate(
+            WorkflowConfig(
+                stack = ProjectStack.ANDROID_NATIVE,
+                branch = "main",
+                buildApk = true,
+                buildIpa = false,
+                javaVersion = "21",
+            ),
+        )
+        assertTrue(androidYaml.contains("java-version: '21'"))
+        assertTrue(androidYaml.contains("android-actions/setup-android@v3"))
+        assertTrue(androidYaml.contains("sdkmanager\" --licenses"))
+        assertTrue(androidYaml.contains("ANDROID_KEYSTORE_BASE64"))
+        assertTrue(androidYaml.contains("find . -maxdepth 3 -name 'gradlew'"))
+        assertTrue(androidYaml.contains("assembleDebug --no-daemon --stacktrace"))
+
+        val rnYaml = WorkflowGenerator.generate(
+            WorkflowConfig(
+                stack = ProjectStack.REACT_NATIVE,
+                branch = "main",
+                buildApk = true,
+                buildIpa = false,
+                isExpoProject = true,
+            ),
+        )
+        assertTrue(rnYaml.contains("expo prebuild --platform android"))
+        assertTrue(rnYaml.contains("assembleRelease --no-daemon"))
+        assertTrue(rnYaml.contains("assembleDebug --no-daemon"))
+    }
 }

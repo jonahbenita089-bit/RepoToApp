@@ -21,8 +21,12 @@ import com.example.data.remote.GitHubUserDto
 import com.example.data.repository.InspectedRepository
 import com.example.data.repository.RepoForgeRepository
 import com.example.domain.ArtifactPackageManager
+import com.example.domain.BuildMode
+import com.example.domain.IosPackagingMode
+import com.example.domain.ParsedJobLogs
 import com.example.domain.ProjectStack
 import com.example.domain.RepoInputParser
+import com.example.domain.RepoSlug
 import com.example.domain.WorkflowConfig
 import com.example.domain.WorkflowGenerator
 import com.example.ui.screens.PendingAccountSetup
@@ -52,6 +56,13 @@ sealed interface RepoInspectState {
     data class Error(val message: String) : RepoInspectState
 }
 
+sealed interface JobLogState {
+    data object Idle : JobLogState
+    data object Loading : JobLogState
+    data class Success(val logs: ParsedJobLogs) : JobLogState
+    data class Error(val message: String) : JobLogState
+}
+
 data class RepoForgeUiState(
     val repoInput: String = "",
     val inspectState: RepoInspectState = RepoInspectState.Idle,
@@ -63,6 +74,16 @@ data class RepoForgeUiState(
     val downloadingItemId: Long? = null,
     val selectedRunJobs: Map<Long, List<GitHubJobDto>> = emptyMap(),
     val loadingJobsRunId: Long? = null,
+    val selectedTrackedRunId: Long? = null,
+    val jobLogsByJobId: Map<Long, JobLogState> = emptyMap(),
+    val activeLogJobId: Long? = null,
+    val lastRunsSyncedAtMillis: Long? = null,
+    val installedSecretNames: Set<String> = emptySet(),
+    val isLoadingSecrets: Boolean = false,
+    val isUploadingAppleCert: Boolean = false,
+    val appleCertError: String? = null,
+    val isUploadingAndroidKeystore: Boolean = false,
+    val androidKeystoreError: String? = null,
     val authenticatedUser: GitHubUserDto? = null,
     val myGitHubRepos: List<GitHubRepoDto> = emptyList(),
     val isLoadingMyRepos: Boolean = false,
@@ -294,6 +315,9 @@ class RepoForgeViewModel(
                 repoInput = slug.fullName,
                 inspectState = RepoInspectState.Loading,
                 selectedRunJobs = emptyMap(),
+                selectedTrackedRunId = null,
+                jobLogsByJobId = emptyMap(),
+                activeLogJobId = null,
             )
         }
 
@@ -311,11 +335,15 @@ class RepoForgeViewModel(
                         isExpoProject = inspected.detection.isExpoProject,
                         attachToGitHubRelease = _uiState.value.workflowConfig.attachToGitHubRelease,
                     )
+                    val initialTrackedRunId = inspected.recentRuns.firstOrNull()?.id
                     _uiState.update {
                         it.copy(
                             inspectState = RepoInspectState.Success(inspected),
                             workflowConfig = newConfig,
                             generatedYaml = WorkflowGenerator.generate(newConfig),
+                            selectedTrackedRunId = initialTrackedRunId,
+                            lastRunsSyncedAtMillis = System.currentTimeMillis(),
+                            installedSecretNames = emptySet(),
                         )
                     }
                     cloudRepository.upsertSavedRepo(
@@ -332,6 +360,8 @@ class RepoForgeViewModel(
                             supportsIpa = stack.supportsIpa,
                         ),
                     )
+                    refreshRepoSecrets()
+                    syncTrackedAndActiveJobs(inspected.slug, inspected.recentRuns, initialTrackedRunId)
                     restartPollingIfNeeded(inspected)
                 }
                 .onFailure { err ->
@@ -390,6 +420,123 @@ class RepoForgeViewModel(
         }
     }
 
+    fun refreshRepoSecrets() {
+        val inspected = (_uiState.value.inspectState as? RepoInspectState.Success)?.repo ?: return
+        if (networkClient.currentToken().isBlank()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingSecrets = true) }
+            repository.fetchRepoSecretNames(inspected.slug)
+                .onSuccess { names ->
+                    _uiState.update { it.copy(isLoadingSecrets = false, installedSecretNames = names) }
+                }
+                .onFailure {
+                    _uiState.update { it.copy(isLoadingSecrets = false) }
+                }
+        }
+    }
+
+    fun clearAppleCertError() {
+        _uiState.update { it.copy(appleCertError = null) }
+    }
+
+    fun uploadAppleCertificateSecrets(
+        p12Base64: String,
+        certPassword: String,
+        profileBase64: String,
+        onSuccess: () -> Unit = {},
+    ) {
+        val inspected = (_uiState.value.inspectState as? RepoInspectState.Success)?.repo ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUploadingAppleCert = true, appleCertError = null) }
+            repository.uploadAppleSigningSecrets(
+                slug = inspected.slug,
+                rawP12Base64 = p12Base64,
+                certPassword = certPassword,
+                rawProfileBase64 = profileBase64,
+            ).onSuccess { updatedNames ->
+                _uiState.update {
+                    val updatedConfig = it.workflowConfig.copy(iosPackagingMode = IosPackagingMode.SIGNED_IPA)
+                    it.copy(
+                        isUploadingAppleCert = false,
+                        installedSecretNames = updatedNames,
+                        workflowConfig = updatedConfig,
+                        generatedYaml = WorkflowGenerator.generate(updatedConfig),
+                    )
+                }
+                onSuccess()
+                _events.emit(UiEvent.ShowMessage("Apple signing secrets installed to ${inspected.slug.fullName}"))
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isUploadingAppleCert = false,
+                        appleCertError = err.message ?: "Failed to upload Apple signing secrets",
+                    )
+                }
+            }
+        }
+    }
+
+    fun switchToUnsignedIpaAndRebuild() {
+        updateWorkflowConfig {
+            it.copy(buildIpa = true, iosPackagingMode = IosPackagingMode.UNSIGNED_IPA)
+        }
+        commitWorkflowToRepo(triggerAfterCommit = true)
+    }
+
+    fun clearAndroidKeystoreError() {
+        _uiState.update { it.copy(androidKeystoreError = null) }
+    }
+
+    fun uploadAndroidKeystoreSecrets(
+        keystoreBase64: String,
+        storePassword: String,
+        keyAlias: String,
+        keyPassword: String,
+        onSuccess: () -> Unit = {},
+    ) {
+        val inspected = (_uiState.value.inspectState as? RepoInspectState.Success)?.repo ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUploadingAndroidKeystore = true, androidKeystoreError = null) }
+            repository.uploadAndroidKeystoreSecrets(
+                slug = inspected.slug,
+                rawKeystoreBase64 = keystoreBase64,
+                storePassword = storePassword,
+                keyAlias = keyAlias,
+                keyPassword = keyPassword,
+            ).onSuccess { updatedNames ->
+                _uiState.update {
+                    it.copy(
+                        isUploadingAndroidKeystore = false,
+                        installedSecretNames = updatedNames,
+                    )
+                }
+                onSuccess()
+                _events.emit(UiEvent.ShowMessage("Android release keystore secrets installed to ${inspected.slug.fullName}"))
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isUploadingAndroidKeystore = false,
+                        androidKeystoreError = err.message ?: "Failed to upload Android keystore secrets",
+                    )
+                }
+            }
+        }
+    }
+
+    fun pushUpdatedApkWorkflowAndRebuild(
+        forceDebugMode: Boolean = false,
+        javaVersionOverride: String? = null,
+    ) {
+        updateWorkflowConfig { current ->
+            current.copy(
+                buildApk = true,
+                buildMode = if (forceDebugMode) BuildMode.DEBUG else current.buildMode,
+                javaVersion = javaVersionOverride ?: current.javaVersion,
+            )
+        }
+        commitWorkflowToRepo(triggerAfterCommit = true)
+    }
+
     private suspend fun refreshAndTriggerGeneratedWorkflow(
         inspected: InspectedRepository,
         config: WorkflowConfig,
@@ -424,7 +571,7 @@ class RepoForgeViewModel(
         )
         repository.triggerWorkflowDispatch(
             slug = inspected.slug,
-            workflowId = targetWorkflowId!!,
+            workflowId = targetWorkflowId,
             branch = config.branch,
             inputs = inputs,
         ).onSuccess {
@@ -479,6 +626,10 @@ class RepoForgeViewModel(
                 .onSuccess { (workflows, runs, artifacts) ->
                     updateInspectedActions(workflows, runs, artifacts)
                     _uiState.update { it.copy(isRefreshingRuns = false) }
+                    val trackedId = _uiState.value.selectedTrackedRunId
+                        ?.takeIf { id -> runs.any { it.id == id } }
+                        ?: runs.firstOrNull()?.id
+                    syncTrackedAndActiveJobs(inspected.slug, runs, trackedId)
                     restartPollingIfNeeded(
                         inspected.copy(workflows = workflows, recentRuns = runs, artifacts = artifacts),
                     )
@@ -490,24 +641,126 @@ class RepoForgeViewModel(
         }
     }
 
+    fun selectTrackedRun(runId: Long) {
+        val inspected = (_uiState.value.inspectState as? RepoInspectState.Success)?.repo ?: return
+        _uiState.update { it.copy(selectedTrackedRunId = runId, activeLogJobId = null) }
+        viewModelScope.launch {
+            fetchJobsAndAutoErrorLogs(inspected.slug, runId, showErrorToast = true)
+        }
+    }
+
     fun loadJobsForRun(runId: Long) {
         val inspected = (_uiState.value.inspectState as? RepoInspectState.Success)?.repo ?: return
         viewModelScope.launch {
-            _uiState.update { it.copy(loadingJobsRunId = runId) }
-            repository.fetchRunJobs(inspected.slug, runId)
-                .onSuccess { jobs ->
-                    _uiState.update { state ->
-                        state.copy(
-                            loadingJobsRunId = null,
-                            selectedRunJobs = state.selectedRunJobs + (runId to jobs),
-                        )
+            fetchJobsAndAutoErrorLogs(inspected.slug, runId, showErrorToast = true)
+        }
+    }
+
+    fun loadLogsForJob(jobId: Long, forceRefresh: Boolean = false) {
+        val inspected = (_uiState.value.inspectState as? RepoInspectState.Success)?.repo ?: return
+        val existing = _uiState.value.jobLogsByJobId[jobId]
+        _uiState.update { it.copy(activeLogJobId = jobId) }
+        if (!forceRefresh && (existing is JobLogState.Loading || existing is JobLogState.Success)) {
+            return
+        }
+        viewModelScope.launch {
+            fetchLogsForJobInternal(inspected.slug, jobId)
+        }
+    }
+
+    private fun syncTrackedAndActiveJobs(
+        slug: RepoSlug,
+        runs: List<com.example.data.remote.GitHubWorkflowRunDto>,
+        trackedRunId: Long?,
+    ) {
+        val runIdsToFetch = buildList {
+            if (trackedRunId != null) add(trackedRunId)
+            runs.filter {
+                it.status.equals("in_progress", ignoreCase = true) ||
+                    it.status.equals("queued", ignoreCase = true) ||
+                    it.status.equals("waiting", ignoreCase = true)
+            }.take(2).forEach { active ->
+                if (!contains(active.id)) add(active.id)
+            }
+        }
+        if (runIdsToFetch.isEmpty()) return
+        viewModelScope.launch {
+            runIdsToFetch.forEach { runId ->
+                fetchJobsAndAutoErrorLogs(
+                    slug = slug,
+                    runId = runId,
+                    showErrorToast = false,
+                    autoFetchFailedLogs = (runId == trackedRunId),
+                )
+            }
+        }
+    }
+
+    private suspend fun fetchJobsAndAutoErrorLogs(
+        slug: RepoSlug,
+        runId: Long,
+        showErrorToast: Boolean,
+        autoFetchFailedLogs: Boolean = true,
+    ) {
+        _uiState.update { it.copy(loadingJobsRunId = runId) }
+        repository.fetchRunJobs(slug, runId)
+            .onSuccess { jobs ->
+                _uiState.update { state ->
+                    state.copy(
+                        loadingJobsRunId = if (state.loadingJobsRunId == runId) null else state.loadingJobsRunId,
+                        selectedRunJobs = state.selectedRunJobs + (runId to jobs),
+                    )
+                }
+                if (autoFetchFailedLogs) {
+                    val failedJobs = jobs.filter {
+                        it.conclusion.equals("failure", ignoreCase = true) ||
+                            it.conclusion.equals("timed_out", ignoreCase = true)
+                    }
+                    if (failedJobs.isNotEmpty()) {
+                        val firstFailed = failedJobs.first()
+                        if (_uiState.value.activeLogJobId == null) {
+                            _uiState.update { it.copy(activeLogJobId = firstFailed.id) }
+                        }
+                        failedJobs.forEach { failedJob ->
+                            val currentState = _uiState.value.jobLogsByJobId[failedJob.id]
+                            if (currentState == null || currentState is JobLogState.Idle) {
+                                fetchLogsForJobInternal(slug, failedJob.id)
+                            }
+                        }
                     }
                 }
-                .onFailure { err ->
-                    _uiState.update { it.copy(loadingJobsRunId = null) }
+            }
+            .onFailure { err ->
+                _uiState.update { state ->
+                    state.copy(
+                        loadingJobsRunId = if (state.loadingJobsRunId == runId) null else state.loadingJobsRunId,
+                    )
+                }
+                if (showErrorToast) {
                     _events.emit(UiEvent.ShowMessage(err.message ?: "Could not load job steps"))
                 }
+            }
+    }
+
+    private suspend fun fetchLogsForJobInternal(slug: RepoSlug, jobId: Long) {
+        _uiState.update { state ->
+            state.copy(jobLogsByJobId = state.jobLogsByJobId + (jobId to JobLogState.Loading))
         }
+        repository.fetchJobLogs(slug, jobId)
+            .onSuccess { parsed ->
+                _uiState.update { state ->
+                    state.copy(jobLogsByJobId = state.jobLogsByJobId + (jobId to JobLogState.Success(parsed)))
+                }
+            }
+            .onFailure { err ->
+                _uiState.update { state ->
+                    state.copy(
+                        jobLogsByJobId = state.jobLogsByJobId + (
+                            jobId to JobLogState.Error(err.message ?: "Unable to stream job logs")
+                        ),
+                    )
+                }
+            }
     }
 
     fun cancelRun(runId: Long) {
@@ -667,7 +920,12 @@ class RepoForgeViewModel(
     ) {
         _uiState.update { state ->
             val currentSuccess = state.inspectState as? RepoInspectState.Success ?: return@update state
+            val resolvedTrackedId = state.selectedTrackedRunId
+                ?.takeIf { currentId -> runs.any { it.id == currentId } }
+                ?: runs.firstOrNull()?.id
             state.copy(
+                selectedTrackedRunId = resolvedTrackedId,
+                lastRunsSyncedAtMillis = System.currentTimeMillis(),
                 inspectState = RepoInspectState.Success(
                     currentSuccess.repo.copy(
                         workflows = workflows,
@@ -695,6 +953,12 @@ class RepoForgeViewModel(
                 val result = repository.refreshActionsData(inspected.slug).getOrNull() ?: continue
                 val (workflows, runs, artifacts) = result
                 updateInspectedActions(workflows, runs, artifacts)
+                val trackedId = _uiState.value.selectedTrackedRunId
+                    ?.takeIf { id -> runs.any { it.id == id } }
+                    ?: runs.firstOrNull()?.id
+                if (trackedId != null) {
+                    fetchJobsAndAutoErrorLogs(inspected.slug, trackedId, showErrorToast = false)
+                }
                 val stillActive = runs.any {
                     it.status.equals("in_progress", ignoreCase = true) ||
                         it.status.equals("queued", ignoreCase = true) ||

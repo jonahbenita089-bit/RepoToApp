@@ -126,6 +126,8 @@ data class GitHubJobDto(
     val conclusion: String? = null,
     @Json(name = "started_at") val startedAt: String? = null,
     @Json(name = "completed_at") val completedAt: String? = null,
+    @Json(name = "runner_name") val runnerName: String? = null,
+    @Json(name = "html_url") val htmlUrl: String? = null,
     val steps: List<GitHubStepDto> = emptyList(),
 )
 
@@ -135,6 +137,8 @@ data class GitHubStepDto(
     val status: String? = null,
     val conclusion: String? = null,
     val number: Int = 0,
+    @Json(name = "started_at") val startedAt: String? = null,
+    @Json(name = "completed_at") val completedAt: String? = null,
 )
 
 @JsonClass(generateAdapter = true)
@@ -178,4 +182,28 @@ data class GitHubReleaseAssetDto(
     val size: Long = 0,
     @Json(name = "browser_download_url") val browserDownloadUrl: String,
     @Json(name = "content_type") val contentType: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class GitHubActionsPublicKeyDto(
+    @Json(name = "key_id") val keyId: String,
+    val key: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class GitHubRepoSecretDto(
+    val name: String,
+    @Json(name = "updated_at") val updatedAt: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class GitHubRepoSecretsResponseDto(
+    @Json(name = "total_count") val totalCount: Int = 0,
+    val secrets: List<GitHubRepoSecretDto> = emptyList(),
+)
+
+@JsonClass(generateAdapter = true)
+data class PutGitHubSecretRequestDto(
+    @Json(name = "encrypted_value") val encryptedValue: String,
+    @Json(name = "key_id") val keyId: String,
 )

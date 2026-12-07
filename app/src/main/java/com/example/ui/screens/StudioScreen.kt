@@ -2,7 +2,6 @@ package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -72,7 +71,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -547,8 +545,8 @@ private fun HeroStudioCard(uiState: RepoForgeUiState) {
                 .fillMaxWidth()
                 .height(176.dp),
         ) {
-            Image(
-                painter = painterResource(id = R.drawable.img_hero_pipeline),
+            AsyncImage(
+                model = R.drawable.img_hero_pipeline,
                 contentDescription = stringResource(id = R.string.cd_hero_banner),
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),

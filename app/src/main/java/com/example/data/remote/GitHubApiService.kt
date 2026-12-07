@@ -113,4 +113,25 @@ interface GitHubApiService {
         @Path("repo") repo: String,
         @Query("per_page") perPage: Int = 15,
     ): List<GitHubReleaseDto>
+
+    @GET("repos/{owner}/{repo}/actions/secrets/public-key")
+    suspend fun getActionsPublicKey(
+        @Path("owner") owner: String,
+        @Path("repo") repo: String,
+    ): GitHubActionsPublicKeyDto
+
+    @GET("repos/{owner}/{repo}/actions/secrets")
+    suspend fun getRepoSecrets(
+        @Path("owner") owner: String,
+        @Path("repo") repo: String,
+        @Query("per_page") perPage: Int = 100,
+    ): GitHubRepoSecretsResponseDto
+
+    @PUT("repos/{owner}/{repo}/actions/secrets/{secret_name}")
+    suspend fun putRepoSecret(
+        @Path("owner") owner: String,
+        @Path("repo") repo: String,
+        @Path("secret_name") secretName: String,
+        @Body body: PutGitHubSecretRequestDto,
+    ): Response<Unit>
 }
