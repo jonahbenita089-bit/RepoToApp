@@ -1,0 +1,74 @@
+name: RepoForge APK & IPA Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_apk:
+        description: 'Build Android APK'
+        type: boolean
+        default: true
+      build_ipa:
+        description: 'Build iOS IPA'
+        type: boolean
+        default: false
+      build_mode:
+        description: 'Build variant (release or debug)'
+        type: choice
+        default: 'release'
+        options:
+          - release
+          - debug
+  push:
+    branches: [ 'main' ]
+
+permissions:
+  contents: write
+
+jobs:
+  build_apk:
+    name: Build Android APK
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_apk }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Android APK
+        run: |
+          if [ -f "gradlew" ]; then
+            chmod +x gradlew
+            GRADLE_CMD="./gradlew"
+          elif [ -f "android/gradlew" ]; then
+            cd android && chmod +x gradlew
+            GRADLE_CMD="./gradlew"
+          else
+            GRADLE_CMD="gradle"
+          fi
+          MODE="${{ inputs.build_mode || 'release' }}"
+          if [ "$MODE" = "debug" ]; then
+            $GRADLE_CMD assembleDebug --no-daemon
+          else
+            $GRADLE_CMD assembleRelease --no-daemon || $GRADLE_CMD assembleDebug --no-daemon
+          fi
+
+      - name: Collect APK artifacts
+        run: |
+          mkdir -p dist/apk
+          find . -path '*/build/outputs/apk/*.apk' -exec cp {} dist/apk/ \;
+          ls -lh dist/apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/apk/*.apk
+          if-no-files-found: error
